@@ -302,6 +302,12 @@ async def on_message(m: Message, bot: Bot):
     conn = await connection(bot, m.business_connection_id)
     if not conn:
         return
+    if m.from_user and m.from_user.id == conn["owner_id"]:  # пишет сам владелец
+        if (conn["owner_id"], m.chat.id) in anim_busy:      # идёт анимация: её кадры не сохраняем
+            return
+        cmd = parse_anim(m.text) if m.text else None
+        if cmd:
+            return await start_anim(bot, conn, m, *cmd)
     if settings(conn["owner_id"])["save_enabled"]:
         store(conn["owner_id"], m)
     if m.from_user and m.from_user.id != conn["owner_id"] and not m.from_user.is_bot:  # пишет собеседник
@@ -313,6 +319,8 @@ async def on_message(m: Message, bot: Bot):
 async def on_edit(m: Message, bot: Bot):
     if not (conn := await connection(bot, m.business_connection_id)):
         return
+    if m.from_user and m.from_user.id == conn["owner_id"] and (conn["owner_id"], m.chat.id) in anim_busy:
+        return  # правки самой анимации не считаем
     old = find(conn["owner_id"], m.chat.id, m.message_id)
     new = m.text or m.caption or ""
     if settings(conn["owner_id"])["save_enabled"]:
@@ -562,7 +570,7 @@ async def cb_back(q: CallbackQuery):
 
 
 PROMO_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # без похожих символов (0/O, 1/I)
-promo_fails = {}  # защита от подбора кодов: user_id -> число неудач
+promo_fails = {}  # защита от подбора кодов: user_id -> (число неудач, время первой неудачи)
 
 
 def make_code():
@@ -585,12 +593,15 @@ async def promo(m: Message, command: CommandObject):
     code = (command.args or "").strip().upper()
     if not code:
         return await m.answer("Отправьте промокод так: /promo ВАШ_КОД")
-    if promo_fails.get(uid, 0) >= 10:
-        return await m.answer("Слишком много неверных попыток. Попробуйте позже.")
+    fails, since = promo_fails.get(uid, (0, 0))
+    if time.time() - since > 3600:  # блокировка действует час
+        fails = 0
+    if fails >= 10:
+        return await m.answer("Слишком много неверных попыток. Попробуйте через час.")
     ensure_user(uid)
     row = db.execute("SELECT * FROM promos WHERE code=?", (code,)).fetchone()
     if not row or row["used"] >= row["max_uses"]:
-        promo_fails[uid] = promo_fails.get(uid, 0) + 1
+        promo_fails[uid] = (fails + 1, since if fails else time.time())
         return await m.answer("❌ Код не найден или уже использован.")
     if db.execute("SELECT 1 FROM promo_uses WHERE code=? AND user_id=?", (code, uid)).fetchone():
         return await m.answer("Вы уже активировали этот код.")
@@ -1148,6 +1159,25 @@ TZ_OFFSET = 3  # часовой пояс для времени в поиске, 
 AUTOREPLY_COOLDOWN = 6 * 3600  # автоответчик отвечает одному человеку не чаще раза в 6 часов
 
 
+MAX_EXPORT = 5000          # максимум сообщений в одном экспорте (последние)
+SEARCH_COOLDOWN = 10       # секунд между поисками у одного человека
+EXPORT_COOLDOWN = 60       # секунд между экспортами у одного человека
+_last_use = {}
+
+
+def cooldown_left(uid, key, seconds):
+    """Сколько секунд ещё ждать; 0 — можно выполнять (и сразу отмечает запуск)."""
+    now = time.time()
+    left = seconds - (now - _last_use.get((uid, key), 0))
+    if left > 0:
+        return int(left) + 1
+    _last_use[(uid, key)] = now
+    if len(_last_use) > 5000:  # чтобы словарь не рос бесконечно
+        for k in [k for k, v in _last_use.items() if now - v > 3600]:
+            _last_use.pop(k, None)
+    return 0
+
+
 def fmt_local(ts):
     return time.strftime("%d.%m.%Y %H:%M", time.gmtime(int(ts) + TZ_OFFSET * 3600))
 
@@ -1202,6 +1232,9 @@ async def search_cmd(m: Message, command: CommandObject):
     q = pad_args(command).lower()
     if len(q) < 2:
         return await m.answer("Поиск по всему вашему архиву.\nФормат: /search слово")
+    wait_s = cooldown_left(uid, "search", SEARCH_COOLDOWN)
+    if wait_s:
+        return await m.answer(f"Не так быстро: повторите поиск через {wait_s} сек.")
     like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     rows = db.execute("SELECT * FROM messages WHERE owner_id=? AND pylower(text) LIKE ? ESCAPE '\\' "
                       "ORDER BY date DESC LIMIT 15", (uid, like)).fetchall()
@@ -1301,7 +1334,7 @@ async def stats_cmd(m: Message):
                    "Самые активные чаты:\n" + "\n".join(lines))
 
 
-def build_export_html(rows, edited_ids):
+def build_export_html(rows, edited_ids, total=None):
     chat = esc(rows[-1]["chat_name"])
     items = []
     for r in rows:
@@ -1314,7 +1347,7 @@ def build_export_html(rows, edited_ids):
             f"<title>Переписка: {chat}</title><style>body{{font-family:sans-serif;max-width:720px;margin:0 auto;padding:16px;"
             "background:#f4f4f5;color:#111}.m{background:#fff;border-radius:12px;padding:10px 14px;margin:8px 0}"
             ".m.del{background:#fee2e2}.h{font-size:12px;color:#666;margin-bottom:4px}</style></head><body>"
-            f"<h2>Переписка: {chat}</h2><p>Сообщений: {len(rows)}. Фото и файлы в экспорт не включены, только пометки.</p>"
+            f"<h2>Переписка: {chat}</h2><p>Сообщений: {len(rows)}{f" (последние из {total})" if total and total > len(rows) else ""}. Фото и файлы в экспорт не включены, только пометки.</p>"
             + "".join(items) + "</body></html>")
 
 
@@ -1325,16 +1358,21 @@ async def export_chat(q: CallbackQuery, bot: Bot):
     if not active(uid):
         return await q.message.answer("Доступ закончился. Оплатить: /buy")
     chat_id = int(q.data.split(":")[1])
-    rows = db.execute("SELECT * FROM messages WHERE owner_id=? AND chat_id=? ORDER BY message_id LIMIT 20000",
-                      (uid, chat_id)).fetchall()
+    wait_s = cooldown_left(uid, "export", EXPORT_COOLDOWN)
+    if wait_s:
+        return await q.message.answer(f"Экспорт можно делать раз в минуту. Повторите через {wait_s} сек.")
+    total = one("SELECT COUNT(*) FROM messages WHERE owner_id=? AND chat_id=?", uid, chat_id)
+    rows = db.execute("SELECT * FROM (SELECT * FROM messages WHERE owner_id=? AND chat_id=? "
+                      "ORDER BY message_id DESC LIMIT ?) ORDER BY message_id", (uid, chat_id, MAX_EXPORT)).fetchall()
     if not rows:
         return await q.message.answer("В этом чате пока нет сообщений.")
     edited_ids = {r[0] for r in db.execute("SELECT message_id FROM edits WHERE owner_id=? AND chat_id=?", (uid, chat_id))}
-    data = build_export_html(rows, edited_ids).encode("utf-8")
+    data = build_export_html(rows, edited_ids, total).encode("utf-8")
     if len(data) > 49 * 1024 * 1024:
         return await q.message.answer("Переписка слишком большая для одного файла.")
     await bot.send_document(uid, BufferedInputFile(data, filename=f"chat_{chat_id}.html"),
-                            caption=f"📄 Экспорт переписки ({len(rows)} сообщ.). Откройте файл в браузере.")
+                            caption=f"📄 Экспорт переписки ({len(rows)} сообщ."
+                                    + (f", последние из {total}" if total > len(rows) else "") + "). Откройте файл в браузере.")
 
 
 async def backup_loop(bot: Bot):
@@ -1361,6 +1399,199 @@ async def backup_loop(bot: Bot):
         await asyncio.sleep(1800)
 
 
+# ---------- анимации в чатах (Telegram Business) ----------
+import math
+import random
+
+anim_busy = set()  # (owner_id, chat_id): в этом чате сейчас идёт анимация
+ANIM_RE = re.compile(r"^\.(type|love|hack|count|beat|wave|sky|load|help)(?:\s+(.*))?$", re.S | re.I)
+ANIM_HELP = ("🎭 Анимации в чатах\n\n"
+             "Напишите в любом подключённом чате, и сообщение превратится в анимацию:\n\n"
+             ".type текст — текст печатается по буквам\n"
+             ".love текст — сердечки и красивая цитата\n"
+             ".hack имя — шуточный «взлом» с полоской загрузки\n"
+             ".count 5 текст — обратный отсчёт и «Поехали!»\n"
+             ".beat текст — пульсирующее сердце\n"
+             ".wave текст — волна пробегает по буквам\n"
+             ".sky текст — мерцающее звёздное небо\n"
+             ".load текст — полоска загрузки, в конце ваш текст\n"
+             ".help — эта подсказка (придёт сюда, в бота)\n\n"
+             "Работает с активной подпиской. Анимацию видит и собеседник.\n"
+             "В Telegram → Настройки → Telegram для бизнеса → Чат-боты у бота должно быть "
+             "разрешено отвечать на сообщения и управлять ими.")
+
+
+def parse_anim(text):
+    mt = ANIM_RE.match(text.strip())
+    return (mt.group(1).lower(), (mt.group(2) or "").strip()) if mt else None
+
+
+def frames_type(arg):
+    text = (arg or "Привет!")[:200]
+    steps = min(len(text), 30)
+    out = []
+    for k in range(1, steps + 1):
+        n = math.ceil(len(text) * k / steps)
+        out.append((text if k == steps else text[:n] + "▌", False))
+    return out
+
+
+def frames_love(arg):
+    text = (arg or "ты мне нравишься")[:150]
+    rows, cols = 4, 7
+    cells = [(r, c) for r in range(rows) for c in range(cols)]
+    random.shuffle(cells)
+    pink = set()
+
+    def grid():
+        return "\n".join("".join("💗" if (r, c) in pink else "🤍" for c in range(cols)) for r in range(rows))
+
+    out = [(grid(), False)]
+    for i, cell in enumerate(cells):
+        pink.add(cell)
+        if i % 3 == 2 or i == len(cells) - 1:
+            out.append((grid(), False))
+    steps = min(len(text), 6)
+    for k in range(1, steps + 1):
+        part = text[:math.ceil(len(text) * k / steps)]
+        out.append((f"{grid()}\n\n<blockquote>{esc(part)}</blockquote>", True))
+    return out
+
+
+def frames_hack(arg):
+    target = (arg or "цель")[:40]
+    out = []
+    for pct in range(0, 101, 10):
+        bars = pct // 10
+        out.append((f"💻 Взламываю: {target}\n[{'█' * bars}{'░' * (10 - bars)}] {pct}%", False))
+    out.append((f"✅ Взлом завершён: {target}\n😄 Шутка! Ничего не взломано.", False))
+    return out
+
+
+def frames_count(arg):
+    parts = (arg or "").split(None, 1)
+    n = int(parts[0]) if parts and parts[0].isdigit() else 5
+    n = max(1, min(n, 10))
+    label = (parts[1] if len(parts) > 1 else (arg if arg and not parts[0].isdigit() else ""))[:100]
+    out = [(f"⏳ {k}" + (f"\n{label}" if label else ""), False) for k in range(n, 0, -1)]
+    out.append(("🎉 Поехали!" + (f"\n{label}" if label else ""), False))
+    return out
+
+
+def frames_beat(arg):
+    text = (arg or "")[:100]
+    cycle = ["🤍", "💗", "❤️", "💗"] * 3
+    out = [(f"{h}  {text}  {h}" if text else h * 3, False) for h in cycle]
+    out.append((f"❤️  {text}  ❤️" if text else "❤️❤️❤️", False))
+    return out
+
+
+def frames_wave(arg):
+    text = (arg or "привет")[:40]
+    steps = min(len(text), 30)
+    out = []
+    for k in range(steps):
+        i = min(len(text) - 1, int(k * len(text) / steps))
+        out.append((text[:i].lower() + text[i].upper() + text[i + 1:].lower(), False))
+    out.append((text, False))
+    return out
+
+
+def frames_sky(arg):
+    text = (arg or "").strip()[:100]
+    rows, cols = 4, 8
+
+    def sky():
+        return "\n".join("".join(random.choice(["✨", "⭐"]) if random.random() < 0.3 else "🌑" for _ in range(cols))
+                         for _ in range(rows))
+    out = [(sky(), False) for _ in range(8)]
+    out.append((sky() + (f"\n\n{text}" if text else ""), False))
+    return out
+
+
+def frames_load(arg):
+    text = (arg or "Готово")[:100]
+    out = []
+    for pct in range(0, 101, 10):
+        bars = pct // 10
+        out.append((f"⏳ Загрузка\n[{'█' * bars}{'░' * (10 - bars)}] {pct}%", False))
+    out.append((f"✅ {text}", False))
+    return out
+
+
+async def _anim_edit(bot: Bot, cid, chat_id, mid, text, html_mode):
+    for _ in range(2):
+        try:
+            await bot.edit_message_text(text=text, chat_id=chat_id, message_id=mid, business_connection_id=cid,
+                                        parse_mode="HTML" if html_mode else None)
+            return
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+        except TelegramBadRequest as e:
+            if "not modified" in str(e).lower():
+                return
+            raise
+
+
+async def run_animation(bot: Bot, conn, m: Message, frames, interval=0.8):
+    cid, chat_id = m.business_connection_id, m.chat.id
+    key = (conn["owner_id"], chat_id)
+    if key in anim_busy:
+        return
+    anim_busy.add(key)
+    target, last = m.message_id, None
+    try:
+        for i, (text, html_mode) in enumerate(frames):
+            if text == last:
+                continue
+            try:
+                await _anim_edit(bot, cid, chat_id, target, text, html_mode)
+            except TelegramBadRequest:
+                if i != 0:
+                    break
+                # свою команду отредактировать нельзя: отправим новое сообщение от имени бота, а команду удалим
+                try:
+                    sent = await bot.send_message(chat_id, text, business_connection_id=cid,
+                                                  parse_mode="HTML" if html_mode else None)
+                except Exception:
+                    await bot.send_message(conn["notify_chat_id"],
+                                           "⚠️ Не получилось сделать анимацию. Проверьте в Telegram → Настройки → "
+                                           "Telegram для бизнеса → Чат-боты, что боту разрешено отвечать на "
+                                           "сообщения и управлять ими.")
+                    return
+                target = sent.message_id
+                try:
+                    await bot.delete_business_messages(cid, [m.message_id])
+                except Exception:
+                    pass
+            last = text
+            await asyncio.sleep(interval)
+    except Exception:
+        logging.exception("Ошибка анимации")
+    finally:
+        anim_busy.discard(key)
+
+
+async def start_anim(bot: Bot, conn, m: Message, name, arg):
+    if name == "help":
+        await bot.send_message(conn["notify_chat_id"], ANIM_HELP)
+        try:
+            await bot.delete_business_messages(m.business_connection_id, [m.message_id])
+        except Exception:
+            pass
+        return
+    frames = {"type": frames_type, "love": frames_love, "hack": frames_hack, "count": frames_count,
+              "beat": frames_beat, "wave": frames_wave, "sky": frames_sky, "load": frames_load}[name](arg)
+    task = asyncio.create_task(run_animation(bot, conn, m, frames))
+    bg_tasks.add(task)
+    task.add_done_callback(bg_tasks.discard)
+
+
+@dp.message(Command("anim"))
+async def anim_cmd(m: Message):
+    await m.answer(ANIM_HELP)
+
+
 async def setup_commands(bot: Bot):
     """Список команд: появляется кнопкой «Меню» рядом со строкой ввода."""
     user_cmds = [BotCommand(command="start", description="🏠 Главное меню"),
@@ -1371,6 +1602,7 @@ async def setup_commands(bot: Bot):
                  BotCommand(command="stats", description="📊 Моя статистика"),
                  BotCommand(command="alerts", description="🔔 Слова-алерты"),
                  BotCommand(command="autoreply", description="🤖 Автоответчик"),
+                 BotCommand(command="anim", description="🎭 Анимации в чатах"),
                  BotCommand(command="paysupport", description="💬 Вопросы по оплате")]
     await bot.set_my_commands(user_cmds)
     if ADMIN_ID is not None:  # у владельца в меню есть ещё админ-команды
