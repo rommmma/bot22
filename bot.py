@@ -471,7 +471,8 @@ async def send_welcome(m: Message, uid: int):
 
 
 @dp.message(CommandStart())
-async def start(m: Message, command: CommandObject):
+async def start(m: Message, command: CommandObject, state: FSMContext):
+    await state.clear()  # выходим из любого ожидания ответа
     arg = (command.args or "").removeprefix("ref_")
     ref = int(arg) if arg.isdigit() and int(arg) != m.from_user.id else None
     ensure_user(m.from_user.id, ref)
@@ -783,7 +784,8 @@ def admin_kb():
     return kb_of([[btn("📊 Статистика", "adm:stats"), btn("📢 Рассылка", "adm:bc")],
                   [btn("🎁 Промокоды", "adm:promo"), btn("👤 Пользователи", "adm:users")],
                   [btn("💰 Платежи", "adm:pay"), btn("⚙️ Настройки", "adm:cfg")],
-                  [btn("👋 Приветствие", "adm:welcome"), btn("💾 Бэкап базы", "adm:backup")]])
+                  [btn("👋 Приветствие", "adm:welcome"), btn("💾 Бэкап базы", "adm:backup")],
+                  [btn("📝 Опрос за бесплатные дни", "sv:menu")]])
 
 
 def back_row():
@@ -1205,7 +1207,9 @@ async def maybe_autoreply(bot: Bot, conn, m: Message):
     try:
         if not active(conn["owner_id"]):  # без подписки автоответчик молчит
             return
-        row = db.execute("SELECT text, enabled FROM autoreply WHERE owner_id=?", (conn["owner_id"],)).fetchone()
+        afk = db.execute("SELECT text FROM afk WHERE owner_id=?", (conn["owner_id"],)).fetchone()
+        row = ({"text": afk["text"], "enabled": 1} if afk else
+               db.execute("SELECT text, enabled FROM autoreply WHERE owner_id=?", (conn["owner_id"],)).fetchone())
         if not row or not row["enabled"] or not row["text"]:
             return
         now = int(time.time())
@@ -1404,19 +1408,35 @@ import math
 import random
 
 anim_busy = set()  # (owner_id, chat_id): в этом чате сейчас идёт анимация
-ANIM_RE = re.compile(r"^\.(type|love|hack|count|beat|wave|sky|load|help)(?:\s+(.*))?$", re.S | re.I)
-ANIM_HELP = ("🎭 Анимации в чатах\n\n"
-             "Напишите в любом подключённом чате, и сообщение превратится в анимацию:\n\n"
-             ".type текст — текст печатается по буквам\n"
-             ".love текст — сердечки и красивая цитата\n"
-             ".hack имя — шуточный «взлом» с полоской загрузки\n"
-             ".count 5 текст — обратный отсчёт и «Поехали!»\n"
+ANIM_CMDS = ("type|love|hack|count|beat|wave|sky|load|fco|ghoul|rps|coin|act|cat|ping|note|afk|streak|"
+             "bold|italic|quote|spoiler|code|gpt|help")
+ANIM_RE = re.compile(r"^\.(" + ANIM_CMDS + r")(?:\s+(.*))?$", re.S | re.I)
+ANIM_HELP = ("🎭 Команды в чатах (пишите в любом подключённом чате)\n\n"
+             "✨ Анимации\n"
+             ".type текст — печать по буквам\n"
+             ".love текст — сердечки и цитата\n"
              ".beat текст — пульсирующее сердце\n"
-             ".wave текст — волна пробегает по буквам\n"
-             ".sky текст — мерцающее звёздное небо\n"
-             ".load текст — полоска загрузки, в конце ваш текст\n"
+             ".wave текст — волна по буквам\n"
+             ".sky текст — звёздное небо\n"
+             ".load текст — полоска загрузки\n"
+             ".count 5 текст — обратный отсчёт\n"
+             ".hack имя — шуточный «взлом»\n"
+             ".ghoul — «я гуль» (1000 − 7)\n\n"
+             "🎲 Развлечения\n"
+             ".fco — предсказание на сегодня\n"
+             ".coin — орёл или решка\n"
+             ".rps — камень, ножницы, бумага\n"
+             ".cat — случайный кот\n"
+             ".act typing 10 — показать «печатает…» (typing, photo, video, voice, file, circle) на N секунд\n\n"
+             "🛠 Удобное\n"
+             ".bold / .italic / .quote / .spoiler / .code текст — форматирование\n"
+             ".note 18:30 текст или .note 30m текст — напоминание (m минуты, h часы, d дни)\n"
+             ".afk текст — режим «не в сети»: автоответ и отчёт, кто писал. Выключить: .afk off\n"
+             ".streak — серия дней, когда вы оба писали в этом чате\n"
+             ".ping — задержка бота\n"
+             ".gpt вопрос — ответ нейросети прямо в чате (в боте: /ask вопрос)\n"
              ".help — эта подсказка (придёт сюда, в бота)\n\n"
-             "Работает с активной подпиской. Анимацию видит и собеседник.\n"
+             "Работает с активной подпиской. Анимации видит и собеседник.\n"
              "В Telegram → Настройки → Telegram для бизнеса → Чат-боты у бота должно быть "
              "разрешено отвечать на сообщения и управлять ими.")
 
@@ -1572,24 +1592,596 @@ async def run_animation(bot: Bot, conn, m: Message, frames, interval=0.8):
         anim_busy.discard(key)
 
 
+PREDICTIONS = [
+    "Сегодня тебя ждёт приятная неожиданность.", "Лучше отложи важный разговор до вечера.",
+    "Удача рядом: делай первый шаг.", "Кто-то давно думает о тебе.",
+    "Сегодня отличный день для новых идей.", "Не спеши с ответом: утро вечера мудренее.",
+    "Тебя ждёт хорошая новость до конца дня.", "Сегодня звёзды советуют выпить чаю и отдохнуть.",
+    "Одно маленькое решение сегодня изменит многое.", "Тебе повезёт там, где ты не ждёшь.",
+    "Кто-то хочет тебе написать, но стесняется.", "Сегодня лучше довериться интуиции.",
+    "Тебя ждёт вкусный сюрприз.", "Не откладывай то, что давно хотел сделать.",
+]
+ACT_ACTIONS = {"typing": "typing", "photo": "upload_photo", "video": "upload_video", "voice": "record_voice",
+               "audio": "upload_voice", "file": "upload_document", "circle": "record_video_note",
+               "sticker": "choose_sticker", "location": "find_location"}
+
+
+def frames_fco(arg):
+    out = [("🔮 Смотрю в хрустальный шар", False), ("🔮 Смотрю в хрустальный шар.", False),
+           ("🔮 Смотрю в хрустальный шар..", False), ("🔮 Смотрю в хрустальный шар...", False)]
+    out.append((f"🔮 Предсказание на сегодня:\n\n{random.choice(PREDICTIONS)}", False))
+    return out
+
+
+def frames_ghoul(arg):
+    lines, n = [], 1000
+    for _ in range(12):
+        lines.append(f"{n} − 7 = {n - 7}")
+        n -= 7
+    out = [("\n".join(lines[:k]), False) for k in range(1, len(lines) + 1)]
+    out.append(("\n".join(lines) + "\n\n😳 Я гуль...", False))
+    return out
+
+
+def frames_rps(arg):
+    pick = random.choice(["✊ Камень", "✌️ Ножницы", "✋ Бумага"])
+    out = [(e, False) for e in ["✊", "✌️", "✋", "✊", "✌️", "✋"]]
+    out.append((f"Выпало: {pick}", False))
+    return out
+
+
+def frames_coin(arg):
+    out = [(f"🪙 {s}", False) for s in ["Подбрасываю", "Подбрасываю.", "Подбрасываю..", "Подбрасываю..."]]
+    out.append((random.choice(["🦅 Орёл!", "🪙 Решка!"]), False))
+    return out
+
+
+def frames_fmt(name, arg):
+    tags = {"bold": "<b>{}</b>", "italic": "<i>{}</i>", "quote": "<blockquote>{}</blockquote>",
+            "spoiler": "<tg-spoiler>{}</tg-spoiler>", "code": "<code>{}</code>"}
+    return [(tags[name].format(esc(arg or "текст")), True)]
+
+
+def calc_streak(owner, chat_id):
+    """Дни подряд, в которые писали оба. Возвращает (текущая серия, рекорд)."""
+    mine, theirs = set(), set()
+    for r in db.execute("SELECT date, sender_id FROM messages WHERE owner_id=? AND chat_id=?", (owner, chat_id)):
+        (mine if r["sender_id"] == owner else theirs).add((r["date"] + TZ_OFFSET * 3600) // 86400)
+    days = sorted(mine & theirs)
+    if not days:
+        return 0, 0
+    best = run = 1
+    for i in range(1, len(days)):
+        run = run + 1 if days[i] == days[i - 1] + 1 else 1
+        best = max(best, run)
+    today = int(time.time() + TZ_OFFSET * 3600) // 86400
+    return (run if days[-1] >= today - 1 else 0), best
+
+
+def parse_when(s):
+    """'18:30 текст' или '30m текст' -> (время UTC, текст) либо None."""
+    mt = re.match(r"^(\d{1,2}):(\d{2})\s+(.+)$", s, re.S)
+    if mt:
+        hh, mm = int(mt.group(1)), int(mt.group(2))
+        if hh > 23 or mm > 59:
+            return None
+        now = time.time()
+        local_midnight = (int(now + TZ_OFFSET * 3600) // 86400) * 86400
+        ts = local_midnight + hh * 3600 + mm * 60 - TZ_OFFSET * 3600
+        return (ts if ts > now else ts + 86400), mt.group(3).strip()
+    mt = re.match(r"^(\d{1,4})\s*([mмhчdд])\s+(.+)$", s, re.S | re.I)
+    if mt:
+        mult = {"m": 60, "м": 60, "h": 3600, "ч": 3600, "d": 86400, "д": 86400}[mt.group(2).lower()]
+        secs = int(mt.group(1)) * mult
+        if not 60 <= secs <= 30 * 86400:
+            return None
+        return time.time() + secs, mt.group(3).strip()
+    return None
+
+
+db.executescript("""
+CREATE TABLE IF NOT EXISTS reminders(id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL, text TEXT NOT NULL, ts INTEGER NOT NULL, sent INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS afk(owner_id INTEGER PRIMARY KEY, text TEXT NOT NULL, since INTEGER NOT NULL);
+""")
+
+
+async def reminder_loop(bot: Bot):
+    """Раз в 20 секунд отправляет сработавшие напоминания (.note)."""
+    while True:
+        try:
+            for r in db.execute("SELECT * FROM reminders WHERE sent=0 AND ts<=?", (int(time.time()),)).fetchall():
+                with db:
+                    db.execute("UPDATE reminders SET sent=1 WHERE id=?", (r["id"],))
+                try:
+                    await bot.send_message(r["chat_id"], f"⏰ Напоминание:\n{r['text']}")
+                except Exception:
+                    logging.exception("Не удалось отправить напоминание")
+        except Exception:
+            logging.exception("Ошибка цикла напоминаний")
+        await asyncio.sleep(20)
+
+
+async def hide_command(bot: Bot, m: Message):
+    """Убирает служебную команду из чата, чтобы собеседник её не видел."""
+    try:
+        await bot.delete_business_messages(m.business_connection_id, [m.message_id])
+    except Exception:
+        try:
+            await bot.edit_message_text(text="✔️", chat_id=m.chat.id, message_id=m.message_id,
+                                        business_connection_id=m.business_connection_id)
+        except Exception:
+            pass
+
+
+async def cmd_note(bot: Bot, conn, m: Message, arg):
+    await hide_command(bot, m)
+    owner, notify = conn["owner_id"], conn["notify_chat_id"]
+    parsed = parse_when(arg)
+    if not parsed or not parsed[1]:
+        return await bot.send_message(notify, "Формат: .note 18:30 текст или .note 30m текст (m — минуты, h — часы, d — дни)")
+    ts, text = parsed
+    if one("SELECT COUNT(*) FROM reminders WHERE owner_id=? AND sent=0", owner) >= 50:
+        return await bot.send_message(notify, "Слишком много активных напоминаний (максимум 50).")
+    with db:
+        db.execute("INSERT INTO reminders(owner_id, chat_id, text, ts) VALUES(?,?,?,?)", (owner, notify, text[:500], int(ts)))
+    await bot.send_message(notify, f"✅ Напомню {fmt_local(ts)} (МСК): {text[:500]}")
+
+
+async def cmd_afk(bot: Bot, conn, m: Message, arg):
+    await hide_command(bot, m)
+    owner, notify = conn["owner_id"], conn["notify_chat_id"]
+    if arg.lower() in ("off", "выкл"):
+        row = db.execute("SELECT since FROM afk WHERE owner_id=?", (owner,)).fetchone()
+        if not row:
+            return await bot.send_message(notify, "Режим «не в сети» и так выключен.")
+        with db:
+            db.execute("DELETE FROM afk WHERE owner_id=?", (owner,))
+        rows = db.execute("SELECT MAX(chat_name) n, COUNT(*) c FROM messages WHERE owner_id=? AND sender_id!=? AND date>=? "
+                          "GROUP BY chat_id ORDER BY c DESC LIMIT 15", (owner, owner, row["since"])).fetchall()
+        report = "\n".join(f"• {r['n']}: {r['c']} сообщ." for r in rows) or "Никто не писал."
+        return await bot.send_message(notify, f"👋 Режим «не в сети» выключен.\nПока вас не было писали:\n\n{report}")
+    text = arg[:500] or "Сейчас не в сети, отвечу позже."
+    with db:
+        db.execute("INSERT OR REPLACE INTO afk(owner_id, text, since) VALUES(?,?,?)", (owner, text, int(time.time())))
+    await bot.send_message(notify, f"😴 Режим «не в сети» включён. Собеседникам отвечу:\n{text}\n\nВыключить: .afk off")
+
+
+async def cmd_act(bot: Bot, conn, m: Message, arg):
+    await hide_command(bot, m)
+    parts = arg.split()
+    key = parts[0].lower() if parts and parts[0].lower() in ACT_ACTIONS else "typing"
+    nums = [p for p in parts if p.isdigit()]
+    secs = max(3, min(int(nums[0]), 30)) if nums else 10
+    try:
+        for _ in range(secs // 4 + 1):
+            await bot.send_chat_action(m.chat.id, ACT_ACTIONS[key], business_connection_id=m.business_connection_id)
+            await asyncio.sleep(4)
+    except Exception:
+        logging.exception("Ошибка .act")
+
+
+async def cmd_cat(bot: Bot, conn, m: Message):
+    import aiohttp
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as s:
+            async with s.get("https://api.thecatapi.com/v1/images/search") as r:
+                url = (await r.json())[0]["url"]
+        await bot.send_photo(m.chat.id, url, business_connection_id=m.business_connection_id)
+        await hide_command(bot, m)
+    except Exception:
+        logging.exception("Ошибка .cat")
+        await bot.send_message(conn["notify_chat_id"], "⚠️ Не получилось получить кота: сервис недоступен или нет прав отправлять сообщения.")
+
+
 async def start_anim(bot: Bot, conn, m: Message, name, arg):
     if name == "help":
         await bot.send_message(conn["notify_chat_id"], ANIM_HELP)
-        try:
-            await bot.delete_business_messages(m.business_connection_id, [m.message_id])
-        except Exception:
-            pass
-        return
-    frames = {"type": frames_type, "love": frames_love, "hack": frames_hack, "count": frames_count,
-              "beat": frames_beat, "wave": frames_wave, "sky": frames_sky, "load": frames_load}[name](arg)
+        return await hide_command(bot, m)
+    if name == "note":
+        return await cmd_note(bot, conn, m, arg)
+    if name == "afk":
+        return await cmd_afk(bot, conn, m, arg)
+    if name == "act":
+        task = asyncio.create_task(cmd_act(bot, conn, m, arg))
+        bg_tasks.add(task)
+        return task.add_done_callback(bg_tasks.discard)
+    if name == "cat":
+        return await cmd_cat(bot, conn, m)
+    if name == "gpt":
+        task = asyncio.create_task(cmd_gpt(bot, conn, m, arg))
+        bg_tasks.add(task)
+        return task.add_done_callback(bg_tasks.discard)
+    if name == "ping":
+        t0 = time.perf_counter()
+        await bot.get_me()
+        frames = [(f"🏓 Понг! {int((time.perf_counter() - t0) * 1000)} мс", False)]
+    elif name == "streak":
+        cur, best = calc_streak(conn["owner_id"], m.chat.id)
+        frames = [(f"🔥 Серия: {cur} дн. подряд\n🏆 Рекорд: {best} дн." if best else
+                   "🔥 Серии пока нет: нужен хотя бы один день, когда писали оба.", False)]
+    elif name in ("bold", "italic", "quote", "spoiler", "code"):
+        frames = frames_fmt(name, arg)
+    else:
+        frames = {"type": frames_type, "love": frames_love, "hack": frames_hack, "count": frames_count,
+                  "beat": frames_beat, "wave": frames_wave, "sky": frames_sky, "load": frames_load,
+                  "fco": frames_fco, "ghoul": frames_ghoul, "rps": frames_rps, "coin": frames_coin}[name](arg)
     task = asyncio.create_task(run_animation(bot, conn, m, frames))
     bg_tasks.add(task)
     task.add_done_callback(bg_tasks.discard)
 
 
+# ---------- нейросеть (любой сервис с OpenAI-совместимым API) ----------
+AI_KEY = read_setting("AI_KEY", "ai_key.txt")
+AI_URL = read_setting("AI_URL", "ai_url.txt") or "https://generativelanguage.googleapis.com/v1beta/openai"
+AI_MODEL = read_setting("AI_MODEL", "ai_model.txt") or "gemini-2.5-flash"
+AI_DAILY_LIMIT = 15  # вопросов в сутки на человека (бесплатные квоты общие для всех, их надо беречь)
+AI_SYSTEM = "Ты полезный ассистент в мессенджере. Отвечай по-русски, коротко и по делу, не длиннее 1500 символов."
+ai_usage = {}
+
+
+def ai_allow(uid):
+    """Считает вопрос; возвращает False, если суточный лимит человека исчерпан."""
+    day = int(time.time() + TZ_OFFSET * 3600) // 86400
+    for k in [k for k in ai_usage if k[1] != day]:
+        ai_usage.pop(k, None)
+    if ai_usage.get((uid, day), 0) >= AI_DAILY_LIMIT:
+        return False
+    ai_usage[(uid, day)] = ai_usage.get((uid, day), 0) + 1
+    return True
+
+
+async def ask_ai(question):
+    import aiohttp
+    payload = {"model": AI_MODEL, "max_tokens": 800,
+               "messages": [{"role": "system", "content": AI_SYSTEM}, {"role": "user", "content": question[:2000]}]}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as s:
+        async with s.post(AI_URL.rstrip("/") + "/chat/completions", json=payload,
+                          headers={"Authorization": f"Bearer {AI_KEY}"}) as r:
+            data = await r.json(content_type=None)
+            if r.status != 200:
+                raise RuntimeError(f"ИИ вернул код {r.status}: {str(data)[:200]}")
+            return data["choices"][0]["message"]["content"].strip()
+
+
+async def cmd_gpt(bot: Bot, conn, m: Message, arg):
+    notify = conn["notify_chat_id"]
+    if not AI_KEY:
+        await bot.send_message(notify, "⚠️ Нейросеть не настроена: администратору нужно добавить ключ AI_KEY.")
+        return await hide_command(bot, m)
+    if not arg:
+        return await bot.send_message(notify, "Формат: .gpt ваш вопрос")
+    if not ai_allow(conn["owner_id"]):
+        await bot.send_message(notify, f"Лимит нейросети на сегодня исчерпан ({AI_DAILY_LIMIT} вопросов). Завтра снова.")
+        return await hide_command(bot, m)
+    try:
+        await bot.send_chat_action(m.chat.id, "typing", business_connection_id=m.business_connection_id)
+    except Exception:
+        pass
+    try:
+        answer = await ask_ai(arg)
+    except Exception:
+        logging.exception("Ошибка нейросети")
+        await bot.send_message(notify, "⚠️ Нейросеть сейчас не отвечает. Попробуйте позже.")
+        return await hide_command(bot, m)
+    text = f"❓ {arg[:300]}\n\n🤖 {answer[:3400]}"
+    await run_animation(bot, conn, m, [(text, False)])
+
+
+@dp.message(Command("ask"))
+async def ask_cmd(m: Message, command: CommandObject):
+    uid = m.from_user.id
+    if not active(uid):
+        return await m.answer("Доступ закончился. Оплатить: /buy")
+    q = pad_args(command)
+    if not AI_KEY:
+        return await m.answer("Нейросеть пока не подключена.")
+    if not q:
+        return await m.answer("Задайте вопрос: /ask что такое чёрная дыра?")
+    if not ai_allow(uid):
+        return await m.answer(f"Лимит на сегодня исчерпан ({AI_DAILY_LIMIT} вопросов). Завтра снова.")
+    wait = await m.answer("🤖 Думаю…")
+    try:
+        answer = await ask_ai(q)
+    except Exception:
+        logging.exception("Ошибка нейросети")
+        return await wait.edit_text("⚠️ Нейросеть сейчас не отвечает. Попробуйте позже.")
+    await wait.edit_text(answer[:4000])
+
+
 @dp.message(Command("anim"))
 async def anim_cmd(m: Message):
     await m.answer(ANIM_HELP)
+
+
+# ---------- опрос за бесплатные дни ----------
+class Sv(StatesGroup):
+    question = State()
+    days = State()
+    reply = State()
+    answering = State()
+
+
+db.executescript("""
+CREATE TABLE IF NOT EXISTS surveys(id INTEGER PRIMARY KEY AUTOINCREMENT, question TEXT NOT NULL,
+    days INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS survey_answers(id INTEGER PRIMARY KEY AUTOINCREMENT, survey_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL, name TEXT, username TEXT, text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+    created_at INTEGER NOT NULL, UNIQUE(survey_id, user_id));
+""")
+SV_MAX_DAYS = 30        # максимум дней за один ответ
+SV_ANSWER_WINDOW = 900  # секунд на написание ответа после нажатия кнопки
+
+
+def sv_active():
+    return db.execute("SELECT * FROM surveys WHERE active=1 ORDER BY id DESC LIMIT 1").fetchone()
+
+
+def sv_back():
+    return [btn("⬅️ К опросу", "sv:menu")]
+
+
+def sv_menu():
+    s = sv_active()
+    if not s:
+        return ("📝 Опрос за бесплатные дни\n\nСейчас активного опроса нет. Опрос запускаете только вы: пишете вопрос, "
+                "число дней и выбираете, кому отправить. Дни выдаются лишь после вашего подтверждения.",
+                kb_of([[btn("➕ Новый опрос", "sv:new")], back_row()]))
+    total = one("SELECT COUNT(*) FROM survey_answers WHERE survey_id=?", s["id"])
+    pending = one("SELECT COUNT(*) FROM survey_answers WHERE survey_id=? AND status='pending'", s["id"])
+    return (f"📝 Опрос идёт\n\n{s['question']}\n\n🎁 За ответ: +{s['days']} дн. (после вашего подтверждения)\n"
+            f"✉️ Ответов: {total}, на проверке: {pending}",
+            kb_of([[btn(f"📬 Ответы на проверке ({pending})", "sv:pending")],
+                   [btn("🛑 Закрыть опрос", "sv:close")], back_row()]))
+
+
+def sv_answer_kb(aid):
+    return kb_of([[btn("✅ Подтвердить", f"svok:{aid}"), btn("❌ Отклонить", f"svno:{aid}")],
+                  [btn("💬 Ответить", f"svre:{aid}")]])
+
+
+def sv_admin_text(a):
+    s = db.execute("SELECT * FROM surveys WHERE id=?", (a["survey_id"],)).fetchone()
+    return (f"📝 <b>Ответ на опрос</b> (+{s['days']} дн. после подтверждения)\n\n"
+            f"{person(a['user_id'], a['name'] or 'без имени', a['username'] or '')}\n\n"
+            f"<b>Вопрос:</b> {esc(s['question'])}\n<b>Ответ:</b> {esc(a['text'])}")
+
+
+async def sv_mark(q: CallbackQuery, line):
+    try:
+        await q.message.edit_text(q.message.html_text + f"\n\n{line}", parse_mode="HTML", reply_markup=None)
+    except Exception:
+        pass
+
+
+async def sv_send(bot: Bot, ids, sid):
+    global broadcast_running
+    s = db.execute("SELECT * FROM surveys WHERE id=?", (sid,)).fetchone()
+    text = (f"📝 Короткий опрос\n\n{s['question']}\n\n"
+            f"🎁 За ответ: +{s['days']} {days_word(s['days'])} доступа (после проверки администратором)")
+    kb = kb_of([[btn("✍️ Ответить", f"svans:{sid}")]])
+    ok = blocked = failed = 0
+    try:
+        for uid in ids:
+            for _ in range(2):
+                try:
+                    await bot.send_message(uid, text, reply_markup=kb)
+                    ok += 1
+                except TelegramRetryAfter as e:
+                    await asyncio.sleep(e.retry_after + 1)
+                    continue
+                except TelegramForbiddenError:
+                    blocked += 1
+                except Exception:
+                    failed += 1
+                break
+            else:
+                failed += 1
+            await asyncio.sleep(0.05)
+    finally:
+        broadcast_running = False
+    await bot.send_message(ADMIN_ID, f"📝 Опрос разослан\n✅ Доставлено: {ok}\n🚫 Заблокировали бота: {blocked}\n"
+                                     f"⚠️ Ошибок: {failed}\n\nОтветы будут приходить сюда с кнопками «Подтвердить» и «Ответить».")
+
+
+@dp.callback_query(F.data.startswith("sv:"), IsAdmin())
+async def sv_admin_cb(q: CallbackQuery, state: FSMContext, bot: Bot):
+    global broadcast_running
+    await q.answer()
+    p = q.data.split(":")
+    act = p[1]
+    if act == "menu":
+        await state.clear()
+        text, kb = sv_menu()
+        return await show(q, text, kb)
+    if act == "new":
+        if sv_active():
+            return await show(q, "Сначала закройте текущий опрос.", kb_of([sv_back()]))
+        await state.set_state(Sv.question)
+        return await show(q, "Напишите вопрос для пользователей (до 500 символов), например: «Чего вам не хватает "
+                             "в боте?»\n/cancel — отмена", kb_of([sv_back()]))
+    if act == "aud" and p[2] in AUDIENCES:
+        data = await state.get_data()
+        if not data.get("question") or not data.get("days"):
+            text, kb = sv_menu()
+            return await show(q, text, kb)
+        n = len(audience_ids(p[2]))
+        return await show(q, f"Проверьте:\n\n📝 {data['question']}\n🎁 За ответ: +{data['days']} дн. "
+                             f"(после вашего подтверждения)\n👥 Получателей: {n}",
+                          kb_of([[btn(f"✅ Разослать ({n})", f"sv:go:{p[2]}")], [btn("❌ Отмена", "sv:menu")]]))
+    if act == "go" and p[2] in AUDIENCES:
+        data = await state.get_data()
+        if broadcast_running:
+            return await show(q, "Сейчас идёт другая рассылка, подождите её окончания.", kb_of([sv_back()]))
+        if not data.get("question") or not data.get("days") or sv_active():
+            text, kb = sv_menu()
+            return await show(q, text, kb)
+        ids = audience_ids(p[2])
+        with db:
+            sid = db.execute("INSERT INTO surveys(question, days, created_at) VALUES(?,?,?)",
+                             (data["question"], data["days"], int(time.time()))).lastrowid
+        await state.clear()
+        broadcast_running = True
+        task = asyncio.create_task(sv_send(bot, ids, sid))
+        bg_tasks.add(task)
+        task.add_done_callback(bg_tasks.discard)
+        return await show(q, f"✅ Опрос запущен, рассылка идёт в фоне ({len(ids)} получателей). "
+                             "Ответы будут приходить сюда.", kb_of([[btn("📝 К опросу", "sv:menu")]]))
+    if act == "pending":
+        rows = db.execute("SELECT * FROM survey_answers WHERE status='pending' ORDER BY id LIMIT 5").fetchall()
+        if not rows:
+            return await show(q, "Нет ответов на проверке.", kb_of([sv_back()]))
+        for a in rows:
+            await q.message.answer(sv_admin_text(a), parse_mode="HTML", reply_markup=sv_answer_kb(a["id"]))
+        return
+    if act == "close":
+        with db:
+            db.execute("UPDATE surveys SET active=0 WHERE active=1")
+        text, kb = sv_menu()
+        return await show(q, "🛑 Опрос закрыт. Новые ответы не принимаются, неразобранные остаются на проверке.\n\n" + text, kb)
+
+
+@dp.message(Sv.question, IsAdmin())
+async def sv_question(m: Message, state: FSMContext):
+    text = (m.text or "").strip()
+    if not text or len(text) > 500:
+        return await m.answer("Пришлите вопрос текстом, до 500 символов. /cancel — отмена")
+    await state.update_data(question=text)
+    await state.set_state(Sv.days)
+    await m.answer(f"Сколько дней доступа давать за подтверждённый ответ? Число от 1 до {SV_MAX_DAYS}.\n/cancel — отмена")
+
+
+@dp.message(Sv.days, IsAdmin())
+async def sv_days(m: Message, state: FSMContext):
+    t = (m.text or "").strip()
+    if not t.isdigit() or not 1 <= int(t) <= SV_MAX_DAYS:
+        return await m.answer(f"Нужно число от 1 до {SV_MAX_DAYS}. /cancel — отмена")
+    await state.update_data(days=int(t))
+    await m.answer("Кому отправить опрос?", reply_markup=kb_of([
+        [btn(f"Всем ({len(audience_ids('all'))})", "sv:aud:all")],
+        [btn(f"С активным доступом ({len(audience_ids('active'))})", "sv:aud:active")],
+        [btn(f"С истёкшим доступом ({len(audience_ids('expired'))})", "sv:aud:expired")],
+        [btn("❌ Отмена", "sv:menu")]]))
+
+
+@dp.callback_query(F.data.startswith("svans:"))
+async def sv_user_start(q: CallbackQuery, state: FSMContext):
+    await q.answer()
+    sid, uid = int(q.data.split(":")[1]), q.from_user.id
+    if not db.execute("SELECT 1 FROM surveys WHERE id=? AND active=1", (sid,)).fetchone():
+        return await q.message.answer("Этот опрос уже закрыт.")
+    u = db.execute("SELECT banned FROM users WHERE id=?", (uid,)).fetchone()
+    if not u or u["banned"]:
+        return
+    if db.execute("SELECT 1 FROM survey_answers WHERE survey_id=? AND user_id=?", (sid, uid)).fetchone():
+        return await q.message.answer("Вы уже ответили на этот опрос, спасибо!")
+    await state.set_state(Sv.answering)
+    await state.update_data(sid=sid, t=time.time())
+    await q.message.answer("✍️ Напишите ответ одним сообщением (до 1000 символов).\nОтмена: /cancel")
+
+
+@dp.message(Command("cancel"))
+async def user_cancel(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer("Отменено.")
+
+
+@dp.message(Sv.answering)
+async def sv_user_answer(m: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    if time.time() - data.get("t", 0) > SV_ANSWER_WINDOW:
+        await state.clear()
+        return await m.answer("Время на ответ истекло. Нажмите «Ответить» в сообщении с опросом ещё раз.")
+    text = (m.text or "").strip()
+    if not text:
+        return await m.answer("Пришлите ответ текстом.")
+    if text.startswith("/"):
+        await state.clear()
+        return await m.answer("Отменено.")
+    if len(text) > 1000:
+        return await m.answer("Слишком длинно, сократите до 1000 символов.")
+    sid = data.get("sid")
+    if not db.execute("SELECT 1 FROM surveys WHERE id=? AND active=1", (sid,)).fetchone():
+        await state.clear()
+        return await m.answer("Этот опрос уже закрыт.")
+    try:
+        with db:
+            aid = db.execute("INSERT INTO survey_answers(survey_id, user_id, name, username, text, created_at) "
+                             "VALUES(?,?,?,?,?,?)", (sid, m.from_user.id, m.from_user.full_name,
+                                                      m.from_user.username or "", text, int(time.time()))).lastrowid
+    except sqlite3.IntegrityError:
+        await state.clear()
+        return await m.answer("Вы уже ответили на этот опрос, спасибо!")
+    await state.clear()
+    await m.answer("✅ Спасибо! Ответ отправлен на проверку. Дни добавятся после подтверждения администратором.")
+    if ADMIN_ID is not None:
+        a = db.execute("SELECT * FROM survey_answers WHERE id=?", (aid,)).fetchone()
+        await bot.send_message(ADMIN_ID, sv_admin_text(a), parse_mode="HTML", reply_markup=sv_answer_kb(aid))
+
+
+@dp.callback_query(F.data.startswith("svok:"), IsAdmin())
+async def sv_ok(q: CallbackQuery, bot: Bot):
+    aid = int(q.data.split(":")[1])
+    a = db.execute("SELECT a.*, s.days FROM survey_answers a JOIN surveys s ON s.id=a.survey_id WHERE a.id=?",
+                   (aid,)).fetchone()
+    if not a:
+        return await q.answer("Ответ не найден", show_alert=True)
+    with db:
+        done = db.execute("UPDATE survey_answers SET status='approved' WHERE id=? AND status='pending'",
+                          (aid,)).rowcount
+    if not done:
+        return await q.answer("Этот ответ уже обработан", show_alert=True)
+    extend(a["user_id"], a["days"])
+    await q.answer("Дни начислены")
+    try:
+        await bot.send_message(a["user_id"], f"🎉 Спасибо за ответ! Вам добавлено +{a['days']} {days_word(a['days'])} доступа.")
+    except Exception:
+        pass
+    await sv_mark(q, f"✅ Подтверждено: начислено +{a['days']} дн.")
+
+
+@dp.callback_query(F.data.startswith("svno:"), IsAdmin())
+async def sv_no(q: CallbackQuery, bot: Bot):
+    aid = int(q.data.split(":")[1])
+    a = db.execute("SELECT * FROM survey_answers WHERE id=?", (aid,)).fetchone()
+    if not a:
+        return await q.answer("Ответ не найден", show_alert=True)
+    with db:
+        done = db.execute("UPDATE survey_answers SET status='rejected' WHERE id=? AND status='pending'",
+                          (aid,)).rowcount
+    if not done:
+        return await q.answer("Этот ответ уже обработан", show_alert=True)
+    await q.answer("Отклонено")
+    try:
+        await bot.send_message(a["user_id"], "К сожалению, ваш ответ в опросе не засчитан.")
+    except Exception:
+        pass
+    await sv_mark(q, "❌ Отклонено")
+
+
+@dp.callback_query(F.data.startswith("svre:"), IsAdmin())
+async def sv_reply_start(q: CallbackQuery, state: FSMContext):
+    await q.answer()
+    await state.set_state(Sv.reply)
+    await state.update_data(aid=int(q.data.split(":")[1]))
+    await q.message.answer("Напишите ответ пользователю одним сообщением. /cancel — отмена")
+
+
+@dp.message(Sv.reply, IsAdmin())
+async def sv_reply_send(m: Message, state: FSMContext, bot: Bot):
+    if not m.text:
+        return await m.answer("Пришлите ответ текстом. /cancel — отмена")
+    data = await state.get_data()
+    a = db.execute("SELECT * FROM survey_answers WHERE id=?", (data.get("aid"),)).fetchone()
+    await state.clear()
+    if not a:
+        return await m.answer("Ответ не найден.")
+    try:
+        await bot.send_message(a["user_id"], "💬 Ответ администратора на ваш ответ в опросе:\n\n" + m.text)
+    except Exception:
+        return await m.answer("Не удалось отправить: возможно, пользователь заблокировал бота.")
+    await m.answer("✅ Ответ отправлен." + (" Теперь можно подтвердить или отклонить ответ:" if a["status"] == "pending" else ""),
+                   reply_markup=sv_answer_kb(a["id"]) if a["status"] == "pending" else None)
 
 
 async def setup_commands(bot: Bot):
@@ -1603,6 +2195,7 @@ async def setup_commands(bot: Bot):
                  BotCommand(command="alerts", description="🔔 Слова-алерты"),
                  BotCommand(command="autoreply", description="🤖 Автоответчик"),
                  BotCommand(command="anim", description="🎭 Анимации в чатах"),
+                 BotCommand(command="ask", description="🧠 Вопрос нейросети"),
                  BotCommand(command="paysupport", description="💬 Вопросы по оплате")]
     await bot.set_my_commands(user_cmds)
     if ADMIN_ID is not None:  # у владельца в меню есть ещё админ-команды
@@ -1631,9 +2224,10 @@ async def main():
         except Exception as e:
             print(f"Не удалось обновить меню команд: {e}")
         print(f"3/3 Готово! Бот @{me.username} работает. Не закрывайте это окно.")
-        task = asyncio.create_task(backup_loop(bot))
-        bg_tasks.add(task)
-        task.add_done_callback(bg_tasks.discard)
+        for coro in (backup_loop(bot), reminder_loop(bot)):
+            task = asyncio.create_task(coro)
+            bg_tasks.add(task)
+            task.add_done_callback(bg_tasks.discard)
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     except Exception as e:
         print(f"ОШИБКА: {type(e).__name__}: {e}")
