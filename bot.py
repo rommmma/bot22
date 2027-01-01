@@ -353,10 +353,16 @@ async def on_delete(e: BusinessMessagesDeleted, bot: Bot):
 
 
 def menu_kb(uid):
-    dot = "🟢" if settings(uid)["save_enabled"] else "🔴"
-    rows = [("🔑 Как подключить бота", "how"), ("🥳 Доступ", "access"), ("👥 Мои рефералы", "refs"),
-            (f"📥 Сохранять чаты | {dot}", "toggle"), ("⚙️ Настройки", "settings")]
-    kb = [[InlineKeyboardButton(text=t, callback_data=d)] for t, d in rows]
+    dot = "🟢 Вкл" if settings(uid)["save_enabled"] else "🔴 Выкл"
+
+    def b(t, d):
+        return InlineKeyboardButton(text=t, callback_data=d)
+
+    kb = [
+        [b("🔑 Подключить", "how"), b("🥳 Доступ", "access")],
+        [b("👥 Рефералы", "refs"), b("⚙️ Настройки", "settings")],
+        [b(f"📥 Сохранение чатов: {dot}", "toggle")],
+    ]
     if SUPPORT_URL.startswith("https://"):
         kb.append([InlineKeyboardButton(text="👨‍💻 Поддержка", url=SUPPORT_URL)])
     return InlineKeyboardMarkup(inline_keyboard=kb)
@@ -435,16 +441,24 @@ def access_line(uid):
         return "⌛ Ваш доступ закончился. Продлить: /buy"
     if left < DAY:
         hours = int(left // 3600) + 1
-        return f"⏳ Ваш доступ: осталось около {hours} ч. (до {fmt_local(time.time() + left)})"
+        return f"⚠️ Ваш доступ: осталось около {hours} ч. Продлить: /buy (до {fmt_local(time.time() + left)})"
     days = int(left // DAY) + (1 if left % DAY else 0)
-    return f"⏳ Ваш доступ: осталось {days} {days_word(days)} (до {fmt_local(time.time() + left)})"
+    icon = "⚠️" if days <= 3 else "⏳"  # за 3 дня до конца — мягкое напоминание продлить
+    tail = " Продлить: /buy" if days <= 3 else ""
+    return f"{icon} Ваш доступ: осталось {days} {days_word(days)}.{tail} (до {fmt_local(time.time() + left)})"
+
+
+def holiday_banner():
+    """Новогодняя строка сама появляется с 20 декабря по 10 января (по Москве) и сама пропадает после."""
+    md = time.gmtime(time.time() + TZ_OFFSET * 3600)[1:3]  # (месяц, день)
+    return "🎄 С Новым годом! 🎄\n\n" if md >= (12, 20) or md <= (1, 10) else ""
 
 
 async def send_welcome(m: Message, uid: int):
     """Приветствие: фото + текст + кнопки меню. Используется в /start и в предпросмотре админки."""
     global _welcome_file_id
     ensure_user(uid)  # на случай предпросмотра у владельца, который ещё не писал /start
-    text, kb = welcome_text() + "\n\n" + access_line(uid), menu_kb(uid)
+    text, kb = holiday_banner() + welcome_text() + "\n\n" + access_line(uid), menu_kb(uid)
     custom = get_text("welcome_photo")  # file_id из админки, "-" = без фото, нет записи = файл welcome.png
     if custom == "-":
         photo = None
@@ -1409,7 +1423,7 @@ import random
 
 anim_busy = set()  # (owner_id, chat_id): в этом чате сейчас идёт анимация
 ANIM_CMDS = ("type|love|hack|count|beat|wave|sky|load|fco|ghoul|rps|coin|act|cat|ping|note|afk|streak|"
-             "bold|italic|quote|spoiler|code|gpt|help")
+             "bold|italic|quote|spoiler|code|gpt|secret|later|mood|anniversary|nye|snow|help")
 ANIM_RE = re.compile(r"^\.(" + ANIM_CMDS + r")(?:\s+(.*))?$", re.S | re.I)
 ANIM_HELP = ("🎭 Команды в чатах (пишите в любом подключённом чате)\n\n"
              "✨ Анимации\n"
@@ -1422,6 +1436,9 @@ ANIM_HELP = ("🎭 Команды в чатах (пишите в любом по
              ".count 5 текст — обратный отсчёт\n"
              ".hack имя — шуточный «взлом»\n"
              ".ghoul — «я гуль» (1000 − 7)\n\n"
+             "🎄 Новый год\n"
+             ".nye текст — новогодний отсчёт и поздравление с бенгальскими огнями\n"
+             ".snow текст — падающий снег и пожелание на снежном фоне\n\n"
              "🎲 Развлечения\n"
              ".fco — предсказание на сегодня\n"
              ".coin — орёл или решка\n"
@@ -1435,6 +1452,10 @@ ANIM_HELP = ("🎭 Команды в чатах (пишите в любом по
              ".streak — серия дней, когда вы оба писали в этом чате\n"
              ".ping — задержка бота\n"
              ".gpt вопрос — ответ нейросети прямо в чате (в боте: /ask вопрос)\n"
+             ".secret 20 текст — секретное сообщение, само удалится через N сек. (5–120, по умолчанию 15)\n"
+             ".later 18:30 текст / .later 2h текст — отправит сообщение в этот чат позже, от вашего имени\n"
+             ".mood — настроение переписки по последним сообщениям\n"
+             ".anniversary — сколько дней вы переписываетесь в этом чате\n"
              ".help — эта подсказка (придёт сюда, в бота)\n\n"
              "Работает с активной подпиской. Анимации видит и собеседник.\n"
              "В Telegram → Настройки → Telegram для бизнеса → Чат-боты у бота должно быть "
@@ -1539,6 +1560,33 @@ def frames_load(arg):
     return out
 
 
+NYE_WISHES = [
+    "Пусть всё задуманное сбудется!", "Новых сил, новых побед, новых приятных сюрпризов!",
+    "Пусть год принесёт больше тепла, чем холода.", "С новым годом и новым счастьем!",
+    "Пусть всё плохое останется в старом году.",
+]
+
+
+def frames_nye(arg):
+    text = (arg or "").strip()[:150]
+    out = [(f"🥂 {k}", False) for k in range(5, 0, -1)]
+    tail = f"\n\n{text}" if text else f"\n\n{random.choice(NYE_WISHES)}"
+    out.append((f"🎉🎆 С Новым годом!{tail}", False))
+    return out
+
+
+def frames_snow(arg):
+    text = (arg or "").strip()[:150]
+    rows, cols = 4, 8
+
+    def snow():
+        return "\n".join("".join(random.choice(["❄️", "🌨️"]) if random.random() < 0.35 else "⬛"
+                                 for _ in range(cols)) for _ in range(rows))
+    out = [(snow(), False) for _ in range(8)]
+    out.append((snow() + f"\n\n☃️ {text if text else 'С наступающим Новым годом!'}", False))
+    return out
+
+
 async def _anim_edit(bot: Bot, cid, chat_id, mid, text, html_mode):
     for _ in range(2):
         try:
@@ -1604,6 +1652,139 @@ PREDICTIONS = [
 ACT_ACTIONS = {"typing": "typing", "photo": "upload_photo", "video": "upload_video", "voice": "record_voice",
                "audio": "upload_voice", "file": "upload_document", "circle": "record_video_note",
                "sticker": "choose_sticker", "location": "find_location"}
+
+
+POS_WORDS = ["люблю","любимый","любимая","классно","отлично","супер","спасибо","рад ","рада","рады",
+             "смешно","ахах","хах","кайф","круто","обожаю","прекрасно","молодец","умница","скучаю",
+             "❤️","😂","🥰","👍","✨","😍","💖","🔥","😊","🙏","💕","☺️","😁","🎉"]
+NEG_WORDS = ["злюсь","бесит","грустно","плохо","устал","устала","обидно","обиделась","обиделся",
+             "ненавиж","надоело","достало","жаль","виноват","прости","прощения","скучно","скандал",
+             "😡","😢","💔","😭","🙄","😠","😞","😔","🤬","😤"]
+SECRET_MIN, SECRET_MAX, SECRET_DEFAULT = 5, 120, 15
+SCHED_MAX_ACTIVE = 50
+
+db.executescript("""
+CREATE TABLE IF NOT EXISTS scheduled(id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL, conn_id TEXT NOT NULL, text TEXT NOT NULL, ts INTEGER NOT NULL,
+    sent INTEGER NOT NULL DEFAULT 0);
+""")
+
+
+def parse_secret(arg):
+    mt = re.match(r"^(\d{1,3})\s+(.+)$", arg or "", re.S)
+    if mt:
+        secs, text = int(mt.group(1)), mt.group(2).strip()
+    else:
+        secs, text = SECRET_DEFAULT, (arg or "").strip()
+    if not text:
+        return None
+    return max(SECRET_MIN, min(secs, SECRET_MAX)), text[:1000]
+
+
+def chat_mood(owner, chat_id, limit=80):
+    rows = db.execute("SELECT text FROM messages WHERE owner_id=? AND chat_id=? AND text!='' "
+                      "ORDER BY message_id DESC LIMIT ?", (owner, chat_id, limit)).fetchall()
+    if len(rows) < 5:
+        return None
+    pos = neg = 0
+    for r in rows:
+        low = r["text"].lower()
+        pos += sum(low.count(w) for w in POS_WORDS)
+        neg += sum(low.count(w) for w in NEG_WORDS)
+    score = 0.5 if pos + neg == 0 else pos / (pos + neg)
+    return score, len(rows), pos, neg
+
+
+def mood_label(score):
+    if score >= 0.8:
+        return "💞 Тёплая и дружелюбная"
+    if score >= 0.6:
+        return "🙂 В целом позитивная"
+    if score >= 0.4:
+        return "😐 Ровная, нейтральная"
+    if score >= 0.2:
+        return "😕 Есть напряжение"
+    return "😬 Похоже, назревает конфликт"
+
+
+def mood_bar(score):
+    filled = round(score * 10)
+    return "🟩" * filled + "⬜️" * (10 - filled)
+
+
+def chat_anniversary(owner, chat_id):
+    row = db.execute("SELECT MIN(date) d, COUNT(*) c FROM messages WHERE owner_id=? AND chat_id=?",
+                     (owner, chat_id)).fetchone()
+    if not row or not row["d"]:
+        return None
+    days = int((time.time() - row["d"]) // 86400)
+    return days, row["c"], row["d"]
+
+
+async def scheduled_loop(bot: Bot):
+    """Раз в 15 секунд отправляет отложенные сообщения (.later) в чат от имени владельца."""
+    while True:
+        try:
+            for r in db.execute("SELECT * FROM scheduled WHERE sent=0 AND ts<=?", (int(time.time()),)).fetchall():
+                with db:
+                    db.execute("UPDATE scheduled SET sent=1 WHERE id=?", (r["id"],))
+                try:
+                    await bot.send_message(r["chat_id"], r["text"], business_connection_id=r["conn_id"])
+                except Exception:
+                    logging.exception("Не удалось отправить отложенное сообщение")
+                    row = db.execute("SELECT notify_chat_id FROM connections WHERE id=?", (r["conn_id"],)).fetchone()
+                    if row:
+                        try:
+                            await bot.send_message(row["notify_chat_id"],
+                                                   f"⚠️ Не получилось отправить отложенное сообщение:\n{r['text'][:200]}\n\n"
+                                                   "Возможно, бот отключён от этого чата или нет прав отвечать.")
+                        except Exception:
+                            pass
+        except Exception:
+            logging.exception("Ошибка цикла отложенных сообщений")
+        await asyncio.sleep(15)
+
+
+async def cmd_secret(bot: Bot, conn, m: Message, arg):
+    await hide_command(bot, m)
+    parsed = parse_secret(arg)
+    if not parsed:
+        return await bot.send_message(conn["notify_chat_id"],
+                                      "Формат: .secret 20 текст (секунды до самоудаления, от 5 до 120; "
+                                      "без числа — 15 секунд).")
+    secs, text = parsed
+    try:
+        sent = await bot.send_message(m.chat.id, f"🙈 Секретное сообщение (исчезнет через {secs} сек.)\n\n{text}",
+                                      business_connection_id=m.business_connection_id)
+    except TelegramBadRequest:
+        logging.exception("Ошибка .secret при отправке")
+        return await bot.send_message(conn["notify_chat_id"],
+                                      "⚠️ Не получилось отправить секретное сообщение: нет прав отвечать в этом чате.")
+    await asyncio.sleep(secs)
+    try:
+        await bot.delete_business_messages(m.business_connection_id, [sent.message_id])
+    except TelegramBadRequest:
+        try:
+            await bot.edit_message_text(text="🙈 Сообщение исчезло.", chat_id=m.chat.id, message_id=sent.message_id,
+                                        business_connection_id=m.business_connection_id)
+        except Exception:
+            logging.exception("Не удалось убрать секретное сообщение")
+
+
+async def cmd_later(bot: Bot, conn, m: Message, arg):
+    await hide_command(bot, m)
+    owner, notify, cid, chat_id = conn["owner_id"], conn["notify_chat_id"], m.business_connection_id, m.chat.id
+    parsed = parse_when(arg)
+    if not parsed or not parsed[1]:
+        return await bot.send_message(notify, "Формат: .later 18:30 текст или .later 2h текст (m/h/d — минуты/часы/дни). "
+                                              "Сообщение уйдёт в этот чат от вашего имени.")
+    ts, text = parsed
+    if one("SELECT COUNT(*) FROM scheduled WHERE owner_id=? AND sent=0", owner) >= SCHED_MAX_ACTIVE:
+        return await bot.send_message(notify, f"Слишком много отложенных сообщений (максимум {SCHED_MAX_ACTIVE}).")
+    with db:
+        db.execute("INSERT INTO scheduled(owner_id, chat_id, conn_id, text, ts) VALUES(?,?,?,?,?)",
+                  (owner, chat_id, cid, text[:1000], int(ts)))
+    await bot.send_message(notify, f"✅ Отправлю в чат «{esc(m.chat.full_name)}» {fmt_local(ts)} (МСК):\n{text[:1000]}")
 
 
 def frames_fco(arg):
@@ -1792,7 +1973,32 @@ async def start_anim(bot: Bot, conn, m: Message, name, arg):
         task = asyncio.create_task(cmd_gpt(bot, conn, m, arg))
         bg_tasks.add(task)
         return task.add_done_callback(bg_tasks.discard)
-    if name == "ping":
+    if name == "secret":
+        task = asyncio.create_task(cmd_secret(bot, conn, m, arg))
+        bg_tasks.add(task)
+        return task.add_done_callback(bg_tasks.discard)
+    if name == "later":
+        return await cmd_later(bot, conn, m, arg)
+    if name == "mood":
+        res = chat_mood(conn["owner_id"], m.chat.id)
+        if not res:
+            frames = [("😶 Пока маловато сообщений, чтобы понять настроение переписки.", False)]
+        else:
+            score, n, pos, neg = res
+            frames = [("📊 Считаю настроение переписки…", False),
+                      (f"{mood_bar(score)}\n\n{mood_label(score)}\n\nПо последним {n} сообщениям "
+                       f"(🙂 {pos} · 🙁 {neg})", False)]
+    elif name == "anniversary":
+        res = chat_anniversary(conn["owner_id"], m.chat.id)
+        if not res:
+            frames = [("😶 В архиве нет сообщений этого чата.", False)]
+        else:
+            days, total, first_ts = res
+            frames = [("📅 Считаю, сколько дней вы вместе…", False),
+                      (f"📅 Вы переписываетесь уже {days} {days_word(days)}\n"
+                       f"✉️ Сообщений в архиве: {total}\n"
+                       f"🕰 Первое сообщение: {fmt_local(first_ts)}", False)]
+    elif name == "ping":
         t0 = time.perf_counter()
         await bot.get_me()
         frames = [(f"🏓 Понг! {int((time.perf_counter() - t0) * 1000)} мс", False)]
@@ -1805,7 +2011,8 @@ async def start_anim(bot: Bot, conn, m: Message, name, arg):
     else:
         frames = {"type": frames_type, "love": frames_love, "hack": frames_hack, "count": frames_count,
                   "beat": frames_beat, "wave": frames_wave, "sky": frames_sky, "load": frames_load,
-                  "fco": frames_fco, "ghoul": frames_ghoul, "rps": frames_rps, "coin": frames_coin}[name](arg)
+                  "fco": frames_fco, "ghoul": frames_ghoul, "rps": frames_rps, "coin": frames_coin,
+                  "nye": frames_nye, "snow": frames_snow}[name](arg)
     task = asyncio.create_task(run_animation(bot, conn, m, frames))
     bg_tasks.add(task)
     task.add_done_callback(bg_tasks.discard)
@@ -2224,7 +2431,7 @@ async def main():
         except Exception as e:
             print(f"Не удалось обновить меню команд: {e}")
         print(f"3/3 Готово! Бот @{me.username} работает. Не закрывайте это окно.")
-        for coro in (backup_loop(bot), reminder_loop(bot)):
+        for coro in (backup_loop(bot), reminder_loop(bot), scheduled_loop(bot)):
             task = asyncio.create_task(coro)
             bg_tasks.add(task)
             task.add_done_callback(bg_tasks.discard)
